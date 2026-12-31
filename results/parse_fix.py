@@ -6,8 +6,10 @@ from results.metric import evaluate_answer
 from eval import set_ratios
 
 
-def parse_answer(name):
-    answers = []
+def parse_answer(name, n_data=100):
+    # None means this scorer uses the answers embedded in the result files.
+    # An empty list from a reference-backed dataset is not that fallback.
+    answers = None
     subtasks = []
     if "many_shot" in name:
         answers = []
@@ -38,8 +40,12 @@ def parse_answer(name):
             d["ground_truth"] = data["ground_truth"]
             answers.append(d)
 
-            if "task" in data:
-                subtasks.append(data["task"])
+            subtasks.append(data.get("task"))
+
+        if not any(task is not None for task in subtasks):
+            subtasks = []
+        elif any(task is None for task in subtasks):
+            raise ValueError(f"Incomplete subtask labels for {name}")
 
     elif "summary_with_needles" in name:
         answers = []
@@ -53,8 +59,9 @@ def parse_answer(name):
             answers.append(data["ground_truth"])
 
     elif name == "quality" or name.startswith("longhealth"):
-        from data.load import load_quality, load_longhealth
-        ds = load_quality(100) if name == "quality" else load_longhealth(name, 100)
+        from data.load import load_dataset_all
+        ds = load_dataset_all(name, tokenizer=None, n_data=n_data)
+        answers = []
         # MCQ: pack (answers_text, gold_labels) per sample as (refs, gold_idx_list)
         for d in ds:
             answers.append({
@@ -63,15 +70,17 @@ def parse_answer(name):
             })
 
     elif name.startswith("ruler"):
-        from data.load import load_ruler
-        ds = load_ruler(name, 100)
+        from data.load import load_dataset_all
+        ds = load_dataset_all(name, tokenizer=None, n_data=n_data)
+        answers = []
         for d in ds:
             # answers per sample = list-of-list (each qa has a list of acceptable refs)
             answers.append(d["answer_refs"])
 
     elif name == "qasper":
-        from data.load import load_qasper
-        ds = load_qasper(100)
+        from data.load import load_dataset_all
+        ds = load_dataset_all(name, tokenizer=None, n_data=n_data)
+        answers = []
         for d in ds:
             answers.append(d["answer_refs"])
 
@@ -124,11 +133,12 @@ if __name__ == "__main__":
     parser.add_argument("--idx", type=int, default=0, help="first sample index to parse")
     parser.add_argument("--num", type=int, default=None, help="number of samples to parse")
     args = parser.parse_args()
+    if args.idx < 0 or (args.num is not None and args.num < 0):
+        parser.error("--idx and --num must be non-negative")
 
     ratios = set_ratios(args.model)
 
     cur_path = "./results"
-    answers_supp, subtasks = parse_answer(args.data)
 
     folder_tag = f"_{args.tag}" if args.tag else ""
     folder_list = glob.glob(
@@ -147,6 +157,20 @@ if __name__ == "__main__":
         and (end_idx is None or result_sample_idx(path) < end_idx)
     ]
     sample_ids = [result_sample_idx(path) for path in folder_list]
+    if len(sample_ids) != len(set(sample_ids)):
+        raise ValueError(f"Duplicate result sample indices: {sample_ids}")
+
+    # Match the generation loader's lower limit, and load sufficient references
+    # even when the result files start at a nonzero index or are sparse.
+    n_data = max(100, end_idx or 0, max(sample_ids, default=-1) + 1)
+    answers_supp, subtasks = parse_answer(args.data, n_data=n_data)
+    if sample_ids and answers_supp is not None and max(sample_ids) >= len(answers_supp):
+        raise ValueError(
+            f"Result sample index {max(sample_ids)} out of range for "
+            f"{len(answers_supp)} reference samples in {args.data}"
+        )
+    if subtasks and len(subtasks) != len(answers_supp):
+        raise ValueError(f"Reference/subtask sample counts differ for {args.data}")
     
     print(f"\nEvaluate {args.data} on {len(folder_list)} samples, {args.model}")
     print(f"level: {args.level}")
@@ -167,7 +191,7 @@ if __name__ == "__main__":
     restore_overhead_stats = {r: [] for r in ratios}
     live_kv_token_stats = {r: [] for r in ratios}
     ctx_len_stats = {r: [] for r in ratios}
-    for i, file in enumerate(folder_list):
+    for sample_idx, file in zip(sample_ids, folder_list):
         with open(file, "r") as f:
             data = json.load(f)
 
@@ -211,15 +235,15 @@ if __name__ == "__main__":
 
         # for some tasks, evaluation require additional information (e.g., code language in repoqa)
         gold_labels = None
-        if answers_supp:
-            answers = answers_supp[i]
+        if answers_supp is not None:
+            answers = answers_supp[sample_idx]
             # MCQ: parse_answer returns dict {answers, gold_labels}
             if isinstance(answers, dict) and "gold_labels" in answers:
                 gold_labels = answers["gold_labels"]
                 answers = answers["answers"]
         subtask = None
         if subtasks:
-            subtask = subtasks[i]
+            subtask = subtasks[sample_idx]
 
         # evaluate answers across compression ratios
         for r in ratios:
