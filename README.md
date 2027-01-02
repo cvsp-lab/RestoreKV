@@ -245,4 +245,4 @@ we thank the authors for their great work — and its inference is implemented o
 
 ## 📬 Contact
 
-- **Changwoo Baek** — [Homepage](https://google.com) · `higok18@pusan.ac.kr`
+- Changwoo Baek · `higok18@pusan.ac.kr`
